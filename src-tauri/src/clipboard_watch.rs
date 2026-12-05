@@ -29,6 +29,43 @@ pub fn suppress_for(duration: Duration) {
     tracker().lock().suppress_until = Some(Instant::now() + duration);
 }
 
+/// Marks the current clipboard sequence number as consumed so an earlier screenshot will not
+/// be re-attached to the AI capsule right after an explicit "Ask AI" capture action.
+pub fn mark_current_clipboard_consumed() {
+    #[cfg(windows)]
+    {
+        imp::mark_current_clipboard_consumed_win32();
+    }
+}
+
+/// Writes an `RgbImage` (and optional pre-encoded lossless PNG bytes) into the Windows clipboard
+/// as both `CF_DIB` and registered `"PNG"` formats for universal compatibility (WeChat, QQ, browsers, Word).
+/// Intentionally does NOT suppress `WM_CLIPBOARDUPDATE` so the AI freshness timer refreshes as expected.
+pub fn write_image_to_clipboard(rgb: &RgbImage, png_bytes: Option<&[u8]>) -> bool {
+    #[cfg(windows)]
+    {
+        imp::write_image_to_clipboard_win32(rgb, png_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (rgb, png_bytes);
+        false
+    }
+}
+
+/// Reads the current clipboard image (preferring lossless `"PNG"`, falling back to `CF_DIB`)
+/// without checking freshness or consuming the AI clipboard tracker.
+pub fn read_clipboard_image_rgb() -> Option<RgbImage> {
+    #[cfg(windows)]
+    {
+        imp::read_clipboard_image_rgb_win32()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn encode_rgb_to_jpeg_data_url(img: RgbImage, max_edge: u32, quality: u8) -> Option<String> {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
@@ -50,15 +87,18 @@ pub fn encode_rgb_to_jpeg_data_url(img: RgbImage, max_edge: u32, quality: u8) ->
 }
 
 pub fn start_clipboard_watcher() {
-    #[cfg(windows)]
-    {
-        std::thread::Builder::new()
-            .name("btw-clipboard-watch".into())
-            .spawn(|| unsafe {
-                imp::run_clipboard_listener_loop();
-            })
-            .ok();
-    }
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            std::thread::Builder::new()
+                .name("btw-clipboard-watch".into())
+                .spawn(|| unsafe {
+                    imp::run_clipboard_listener_loop();
+                })
+                .ok();
+        }
+    });
 }
 
 /// Fast non-consuming check used by the mouse hook to see if a fresh screenshot is waiting on the clipboard.
@@ -107,7 +147,8 @@ mod imp {
     use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
     use windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -120,6 +161,106 @@ mod imp {
     const CF_DIB_FMT: u32 = 8;
     const CF_UNICODETEXT_FMT: u32 = 13;
     const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
+
+    fn png_clipboard_format() -> u32 {
+        static PNG_FMT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *PNG_FMT.get_or_init(|| unsafe {
+            let name: Vec<u16> = "PNG\0".encode_utf16().collect();
+            RegisterClipboardFormatW(PCWSTR(name.as_ptr()))
+        })
+    }
+
+    pub fn mark_current_clipboard_consumed_win32() {
+        unsafe {
+            let seq = GetClipboardSequenceNumber();
+            if seq != 0 {
+                tracker().lock().consumed_seq = Some(seq);
+            }
+        }
+    }
+
+    unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+            return false;
+        };
+        let dst = GlobalLock(hmem) as *mut u8;
+        if dst.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        let _ = GlobalUnlock(hmem);
+        SetClipboardData(format, HANDLE(hmem.0)).is_ok()
+    }
+
+    pub fn write_image_to_clipboard_win32(rgb: &RgbImage, png_bytes: Option<&[u8]>) -> bool {
+        let dib = crate::capture::encode_rgb_to_dib24(rgb);
+        let owned_png = if png_bytes.is_none() {
+            crate::capture::encode_rgb_to_png_bytes(rgb)
+        } else {
+            None
+        };
+        let png_slice = png_bytes.or(owned_png.as_deref());
+
+        unsafe {
+            if !open_clipboard_retry() {
+                return false;
+            }
+            let _ = EmptyClipboard();
+            let dib_ok = set_clipboard_bytes(CF_DIB_FMT, &dib);
+            let mut png_ok = false;
+            if let Some(png) = png_slice {
+                let fmt = png_clipboard_format();
+                if fmt != 0 {
+                    png_ok = set_clipboard_bytes(fmt, png);
+                }
+            }
+            let _ = CloseClipboard();
+            dib_ok || png_ok
+        }
+    }
+
+    pub fn read_clipboard_image_rgb_win32() -> Option<RgbImage> {
+        unsafe {
+            let png_fmt = png_clipboard_format();
+            let has_png = png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok();
+            let has_dib = IsClipboardFormatAvailable(CF_DIB_FMT).is_ok();
+            if !has_png && !has_dib {
+                return None;
+            }
+            if !open_clipboard_retry() {
+                return None;
+            }
+
+            let mut result = None;
+            if has_png {
+                if let Ok(handle) = GetClipboardData(png_fmt) {
+                    let hglobal = HGLOBAL(handle.0);
+                    let total_size = GlobalSize(hglobal);
+                    if total_size > 16 && total_size < 64 * 1024 * 1024 {
+                        let ptr = GlobalLock(hglobal) as *const u8;
+                        if !ptr.is_null() {
+                            let bytes = std::slice::from_raw_parts(ptr, total_size);
+                            if let Ok(dyn_img) = image::load_from_memory_with_format(
+                                bytes,
+                                image::ImageFormat::Png,
+                            ) {
+                                result = Some(dyn_img.to_rgb8());
+                            }
+                            let _ = GlobalUnlock(hglobal);
+                        }
+                    }
+                }
+            }
+            if result.is_none() && has_dib {
+                result = read_dib_from_open_clipboard();
+            }
+            let _ = CloseClipboard();
+            result
+        }
+    }
 
     pub unsafe fn run_clipboard_listener_loop() {
         let class_name: Vec<u16> = "BTWFloatClipboardWatcher\0".encode_utf16().collect();

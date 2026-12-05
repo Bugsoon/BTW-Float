@@ -20,9 +20,12 @@ import {
 import {
   fetchProviderModels,
   getConfig,
+  getHotkeyStatus,
   listRunningProcesses,
   saveAppConfig,
+  setKeyboardRecording,
   setMouseRecording,
+  suggestAvailableHotkey,
 } from "../lib/commands";
 import type {
   AppConfig,
@@ -36,7 +39,8 @@ type HotkeyField =
   | "togglePopup"
   | "mouseToggle"
   | "captureRegion"
-  | "captureWindow";
+  | "captureWindow"
+  | "pinClipboard";
 
 const PROVIDER_PRESETS = [
   {
@@ -81,14 +85,79 @@ function formatKeyboardEvent(e: KeyboardEvent): string | null {
 
   let key = e.key;
   if (key === " ") key = "Space";
+  else if (key === "PrintScreen" || e.code === "PrintScreen") key = "PrintScreen";
   else if (key.length === 1) key = key.toUpperCase();
   else if (key.startsWith("Arrow")) key = key.replace("Arrow", "");
 
-  if (mods.length === 0 && !/^F\d+$/.test(key)) {
-    return null; // Require modifier for regular keys
+  if (mods.length === 0 && !/^F\d+$/.test(key) && key !== "PrintScreen") {
+    return null; // Require modifier for regular keys (allow bare F1-F12 & PrintScreen)
   }
   return [...mods, key].join("+");
 }
+
+function normalizeShortcut(raw: string): string {
+  const mods: string[] = [];
+  let main = "";
+  for (const part of raw
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean)) {
+    const lower = part.toLowerCase();
+    if (lower === "ctrl" || lower === "control") {
+      if (!mods.includes("ctrl")) mods.push("ctrl");
+    } else if (lower === "alt" || lower === "option") {
+      if (!mods.includes("alt")) mods.push("alt");
+    } else if (lower === "shift") {
+      if (!mods.includes("shift")) mods.push("shift");
+    } else if (lower === "super" || lower === "meta" || lower === "win") {
+      if (!mods.includes("super")) mods.push("super");
+    } else {
+      main = lower;
+    }
+  }
+  mods.sort();
+  return [...mods, main].filter(Boolean).join("+");
+}
+
+function formatKeyCap(part: string): string {
+  const lower = part.trim().toLowerCase();
+  if (lower === "super" || lower === "meta") return "Win";
+  if (lower === "printscreen") return "PrtSc";
+  return part.trim();
+}
+
+const SHORTCUT_PRESETS = [
+  {
+    id: "btw",
+    name: "BTW 原版风格",
+    badge: "完整版默认",
+    desc: "Alt+A 截图 · Alt+T 贴图（微信用户如冲突可切 QQ 风格）",
+    captureRegion: "Alt+A",
+    pinClipboard: "Alt+T",
+    captureWindow: "Alt+S",
+    togglePopup: "Alt+Space",
+  },
+  {
+    id: "qq",
+    name: "QQ 习惯风格",
+    badge: "仿 QQ",
+    desc: "Ctrl+Alt+A 截图 · Ctrl+Alt+T 贴图（避开微信 Alt+A）",
+    captureRegion: "Ctrl+Alt+A",
+    pinClipboard: "Ctrl+Alt+T",
+    captureWindow: "Ctrl+Alt+S",
+    togglePopup: "Alt+Space",
+  },
+  {
+    id: "windows",
+    name: "Windows 截图风格",
+    badge: "系统习惯",
+    desc: "Shift+Win+S 截图 · Shift+Win+T 贴图（如被系统占用可点自动换键）",
+    captureRegion: "Shift+Super+S",
+    pinClipboard: "Shift+Super+T",
+    captureWindow: "Alt+S",
+    togglePopup: "Alt+Space",
+  },
+] as const;
 
 const MOUSE_SIDE_MODES = [
   {
@@ -119,22 +188,36 @@ const MOUSE_SIDE_MODES = [
 
 const KEYBOARD_SHORTCUT_ITEMS = [
   {
+    field: "captureRegion" as const,
+    title: "区域截图 / 标注贴图",
+    desc: "冻结当前屏幕，支持框选、标注、复制、保存、贴图或问 AI",
+    defaultValue: "Alt+A",
+    liteDefaultValue: "F1",
+    aiOnly: false,
+  },
+  {
+    field: "pinClipboard" as const,
+    title: "贴剪贴板图片到桌面",
+    desc: "将系统剪贴板里的图片一键钉在桌面上（类似 Snipaste F3）",
+    defaultValue: "Alt+T",
+    liteDefaultValue: "F3",
+    aiOnly: false,
+  },
+  {
     field: "togglePopup" as const,
     title: "打开 / 收起 AI 输入框",
     desc: "随时唤醒或隐藏胶囊问答框",
     defaultValue: "Alt+Space",
-  },
-  {
-    field: "captureRegion" as const,
-    title: "框选屏幕区域提问",
-    desc: "拖动框选屏幕上任意一块画面发给 AI",
-    defaultValue: "Alt+A",
+    liteDefaultValue: "",
+    aiOnly: true,
   },
   {
     field: "captureWindow" as const,
     title: "截取当前窗口提问",
     desc: "一键截取当前正在看的软件窗口发给 AI",
     defaultValue: "Alt+S",
+    liteDefaultValue: "",
+    aiOnly: true,
   },
 ] as const;
 
@@ -422,12 +505,19 @@ export function SettingsWindow() {
   };
 
   useEffect(() => {
-    void getConfig().then(setConfig);
+    void getConfig().then((cfg) => {
+      setConfig(cfg);
+      if (!cfg.enableAi) {
+        setTab((prev) => (prev === "models" ? "hotkeys" : prev));
+      }
+    });
+    void getHotkeyStatus().then(setBindResults);
     const unlistenPromise = listen<AppConfig>("config:updated", (ev) => {
       setConfig((prev) =>
         prev
           ? {
               ...prev,
+              enableAi: ev.payload.enableAi,
               ui: {
                 ...prev.ui,
                 showBall: ev.payload.ui.showBall,
@@ -437,6 +527,9 @@ export function SettingsWindow() {
             }
           : ev.payload
       );
+      if (!ev.payload.enableAi) {
+        setTab((prev) => (prev === "models" ? "hotkeys" : prev));
+      }
     });
     return () => {
       void unlistenPromise.then((fn) => fn());
@@ -446,7 +539,9 @@ export function SettingsWindow() {
   // Separate mouse side-button detection vs keyboard shortcut recording
   useEffect(() => {
     const isMouseRec = recordingField === "mouseToggle";
+    const isKeyboardRec = recordingField !== null && !isMouseRec;
     void setMouseRecording(isMouseRec);
+    void setKeyboardRecording(isKeyboardRec);
 
     if (!recordingField) {
       return;
@@ -455,14 +550,41 @@ export function SettingsWindow() {
     const applyCapturedBinding = (val: string, msg: string) => {
       setConfig((prev) => {
         if (!prev) return prev;
+        const nextHotkeys = { ...prev.hotkeys, [recordingField]: val };
+        let conflictNote = "";
+        if (!isMouseRec && val.trim()) {
+          const targetNorm = normalizeShortcut(val);
+          const kbFields: Array<{ key: Exclude<HotkeyField, "mouseToggle">; label: string }> = [
+            { key: "captureRegion", label: "区域截图" },
+            { key: "pinClipboard", label: "贴剪贴板图片" },
+            { key: "togglePopup", label: "AI 输入框" },
+            { key: "captureWindow", label: "截取当前窗口" },
+          ];
+          for (const f of kbFields) {
+            if (f.key === recordingField) continue;
+            if (!prev.enableAi && (f.key === "togglePopup" || f.key === "captureWindow")) {
+              continue;
+            }
+            const existing = prev.hotkeys[f.key]?.trim();
+            if (existing && normalizeShortcut(existing) === targetNorm) {
+              nextHotkeys[f.key] = "";
+              conflictNote = `（已自动清空冲突的「${f.label}」）`;
+            }
+          }
+        }
         const next: AppConfig = {
           ...prev,
-          hotkeys: { ...prev.hotkeys, [recordingField]: val },
+          hotkeys: nextHotkeys,
         };
         void saveAppConfig(next).then((res) => {
           setBindResults(res);
           const hasErr = res.some((r) => !r.ok);
-          showToast(hasErr ? "快捷键被其他软件占用，请换一个" : msg);
+          showToast(
+            hasErr
+              ? "快捷键被其他软件占用，可点击「自动换可用键」"
+              : `${msg}${conflictNote}`,
+            2800
+          );
         });
         return next;
       });
@@ -501,6 +623,7 @@ export function SettingsWindow() {
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       void setMouseRecording(false);
+      void setKeyboardRecording(false);
       if (unlistenPromise) {
         void unlistenPromise.then((fn) => fn());
       }
@@ -846,10 +969,12 @@ export function SettingsWindow() {
         {/* Sidebar tabs */}
         <nav className="w-44 shrink-0 space-y-1 border-r border-slate-200/90 bg-white/60 p-3">
           {[
-            { id: "models" as const, label: "模型与 API", icon: Sparkles },
+            ...(config.enableAi
+              ? [{ id: "models" as const, label: "模型与 API", icon: Sparkles }]
+              : []),
             {
               id: "hotkeys" as const,
-              label: "快捷键与侧键",
+              label: config.enableAi ? "快捷键与侧键" : "快捷键与防冲突",
               icon: MousePointerClick,
             },
             { id: "ui" as const, label: "后台与交互", icon: Sliders },
@@ -876,7 +1001,7 @@ export function SettingsWindow() {
 
         {/* Content pane */}
         <div className="glass-scroll min-w-0 flex-1 overflow-y-auto p-6">
-          {tab === "models" && (
+          {tab === "models" && config.enableAi && (
             <div className="space-y-5">
               {/* Quick presets */}
               <div className="flex flex-wrap items-center gap-2">
@@ -1291,7 +1416,8 @@ export function SettingsWindow() {
 
           {tab === "hotkeys" && (
             <div className="space-y-5">
-              {/* Section 1: Mouse Side Button */}
+              {/* Section 1: Mouse Side Button (AI mode only) */}
+              {config.enableAi && (
               <div className={`space-y-3.5 rounded-2xl border p-4 ${cardCls}`}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1482,25 +1608,85 @@ export function SettingsWindow() {
                   </div>
                 )}
               </div>
+              )}
 
-              {/* Section 2: Keyboard Shortcuts */}
-              <div className={`space-y-3 rounded-2xl border p-4 ${cardCls}`}>
+              {/* Section 2: Keyboard Shortcuts & Presets */}
+              <div className={`space-y-3.5 rounded-2xl border p-4 ${cardCls}`}>
                 <div>
                   <div
                     className={`flex items-center gap-2 text-sm font-medium ${titleCls}`}
                   >
                     <Keyboard className={`h-4 w-4 ${iconAccentCls}`} />
-                    <span>键盘快捷键</span>
+                    <span>键盘快捷键方案与冲突管理</span>
                   </div>
                   <p className={`mt-0.5 text-xs ${mutedCls}`}>
-                    点击右侧按键框即可按下新组合键替换（按 Esc 取消）
+                    可一键切换 BTW 原版 / QQ / Windows 截图习惯，或点击任意按键框自由录制（支持 Win 组合键、F1~F12 与 PrintScreen，按 Esc 取消）
                   </p>
                 </div>
 
+                {/* One-click shortcut style presets */}
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  {SHORTCUT_PRESETS.map((preset) => {
+                    const isActive =
+                      normalizeShortcut(config.hotkeys.captureRegion) ===
+                        normalizeShortcut(preset.captureRegion) &&
+                      normalizeShortcut(config.hotkeys.pinClipboard) ===
+                        normalizeShortcut(preset.pinClipboard);
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          setRecordingField(null);
+                          commitConfig(
+                            {
+                              ...config,
+                              hotkeys: {
+                                ...config.hotkeys,
+                                captureRegion: preset.captureRegion,
+                                pinClipboard: preset.pinClipboard,
+                                ...(config.enableAi
+                                  ? {
+                                      captureWindow: preset.captureWindow,
+                                      togglePopup: preset.togglePopup,
+                                    }
+                                  : {}),
+                              },
+                            },
+                            `已切换为「${preset.name}」`
+                          );
+                        }}
+                        className={`flex flex-col items-start gap-1 rounded-xl border p-2.5 text-left transition ${
+                          isActive
+                            ? "border-sky-400 bg-sky-50/90 shadow-xs"
+                            : "border-slate-200 bg-slate-50/70 hover:border-slate-300 hover:bg-slate-100/80"
+                        }`}
+                      >
+                        <div className="flex w-full items-center justify-between gap-1.5">
+                          <span className={`text-xs font-medium ${titleCls}`}>
+                            {preset.name}
+                          </span>
+                          <span className="rounded-full bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
+                            {preset.badge}
+                          </span>
+                        </div>
+                        <p className={`text-[11px] leading-snug ${mutedCls}`}>
+                          {preset.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+
                 <div className="space-y-2">
-                  {KEYBOARD_SHORTCUT_ITEMS.map((item) => {
+                  {KEYBOARD_SHORTCUT_ITEMS.filter(
+                    (item) => config.enableAi || !item.aiOnly
+                  ).map((item) => {
                     const isRec = recordingField === item.field;
-                    const rawVal = config.hotkeys[item.field].trim();
+                    const rawVal = (config.hotkeys[item.field] ?? "").trim();
+                    const defVal = config.enableAi
+                      ? item.defaultValue
+                      : item.liteDefaultValue;
                     const bindErr = bindResults.find(
                       (r) => r.action === item.field && !r.ok
                     );
@@ -1508,7 +1694,9 @@ export function SettingsWindow() {
                     return (
                       <div
                         key={item.field}
-                        className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 ${rowCls}`}
+                        className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 ${
+                          bindErr ? "border-rose-300 bg-rose-50/50" : rowCls
+                        }`}
                       >
                         <div className="min-w-0">
                           <div className={`text-[13px] ${titleCls}`}>
@@ -1516,9 +1704,40 @@ export function SettingsWindow() {
                           </div>
                           <div className={`text-[11px] ${mutedCls}`}>
                             {bindErr?.error ? (
-                              <span className="text-rose-600">
-                                {bindErr.error}
-                              </span>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                                <span className="text-rose-600">
+                                  {bindErr.error}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void suggestAvailableHotkey(item.field).then(
+                                      (cand) => {
+                                        if (!cand) {
+                                          showToast(
+                                            "未探测到空闲推荐键，请手动录制其他组合键",
+                                            2600
+                                          );
+                                          return;
+                                        }
+                                        commitConfig(
+                                          {
+                                            ...config,
+                                            hotkeys: {
+                                              ...config.hotkeys,
+                                              [item.field]: cand,
+                                            },
+                                          },
+                                          `已自动切换为无冲突快捷键 ${cand}`
+                                        );
+                                      }
+                                    );
+                                  }}
+                                  className="rounded-md border border-sky-300 bg-white px-2 py-0.5 text-[11px] font-medium text-sky-700 transition hover:bg-sky-50"
+                                >
+                                  自动换可用键
+                                </button>
+                              </div>
                             ) : (
                               item.desc
                             )}
@@ -1534,6 +1753,8 @@ export function SettingsWindow() {
                             className={`flex min-w-[136px] items-center justify-center gap-1 rounded-xl border px-3 py-1.5 text-xs transition ${
                               isRec
                                 ? "border-sky-400 bg-sky-50 text-sky-700 animate-pulse"
+                                : bindErr
+                                ? "border-rose-300 bg-white text-rose-700 hover:bg-rose-50"
                                 : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
                             }`}
                           >
@@ -1549,7 +1770,7 @@ export function SettingsWindow() {
                                     <span className="text-slate-400">+</span>
                                   )}
                                   <kbd className="rounded border border-slate-300 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 shadow-2xs">
-                                    {k}
+                                    {formatKeyCap(k)}
                                   </kbd>
                                 </span>
                               ))
@@ -1558,7 +1779,7 @@ export function SettingsWindow() {
                             )}
                           </button>
 
-                          {rawVal !== item.defaultValue && (
+                          {rawVal !== defVal && (
                             <button
                               type="button"
                               onClick={() =>
@@ -1567,13 +1788,13 @@ export function SettingsWindow() {
                                     ...config,
                                     hotkeys: {
                                       ...config.hotkeys,
-                                      [item.field]: item.defaultValue,
+                                      [item.field]: defVal,
                                     },
                                   },
-                                  `已恢复默认 ${item.defaultValue}`
+                                  `已恢复默认 ${defVal}`
                                 )
                               }
-                              title={`恢复默认 (${item.defaultValue})`}
+                              title={`恢复默认 (${defVal})`}
                               className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-sky-700"
                             >
                               <RotateCcw className="h-3.5 w-3.5" />
@@ -1670,7 +1891,40 @@ export function SettingsWindow() {
           {tab === "ui" && (
             <div className={`space-y-3 rounded-2xl border p-4 ${cardCls}`}>
               <div className="rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-sky-800">
-                BTW-Float 默认在后台常驻运行（任务管理器归类为「后台进程」，不占用任务栏与 Alt+Tab 列表）并默认显示桌面悬浮球。关闭设置或问答框后会继续留在后台；如需彻底退出，请点击托盘图标选择「退出 BTW-Float」。
+                {config.enableAi
+                  ? "BTW-Float 默认在后台常驻运行（任务管理器归类为「后台进程」，不占用任务栏与 Alt+Tab 列表）。关闭设置或问答框后会继续留在后台；如需彻底退出，请右键托盘图标选择「退出 BTW-Float」。"
+                  : "当前处于极简截图贴图模式（无 AI 纯净态）：静默驻留系统托盘，左键点托盘图标或按快捷键即可截屏，所有 AI 入口与剪贴板监听均已关闭。"}
+              </div>
+
+              <div
+                className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${rowCls}`}
+              >
+                <div>
+                  <div className={`text-[13px] font-medium ${titleCls}`}>
+                    启用 AI 悬浮球与问答能力（enableAI）
+                  </div>
+                  <div className={`text-[11px] ${mutedCls}`}>
+                    关闭后自动隐藏所有「问 AI」入口、模型设置与剪贴板监听，变身为极简纯净截图贴图工具
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.enableAi}
+                  onChange={(checked) => {
+                    commitConfig(
+                      {
+                        ...config,
+                        enableAi: checked,
+                        ui: {
+                          ...config.ui,
+                          showBall: checked ? config.ui.showBall : false,
+                        },
+                      },
+                      checked
+                        ? "已开启完整 AI 悬浮球能力"
+                        : "已切换为纯净截图贴图模式"
+                    );
+                  }}
+                />
               </div>
 
               <div
@@ -1679,7 +1933,9 @@ export function SettingsWindow() {
                 <div>
                   <div className={`text-[13px] ${titleCls}`}>显示桌面悬浮球</div>
                   <div className={`text-[11px] ${mutedCls}`}>
-                    默认开启，可在此或点击系统托盘图标随时隐藏；隐藏后仍可通过鼠标侧键、快捷键或托盘图标呼出
+                    {config.enableAi
+                      ? "默认开启，可在此或点击系统托盘图标随时隐藏；隐藏后仍可通过鼠标侧键、快捷键或托盘图标呼出"
+                      : "纯净模式下默认关闭以保持桌面清爽；开启后单击悬浮球可直接触发区域截图"}
                   </div>
                 </div>
                 <ToggleSwitch
@@ -1693,6 +1949,7 @@ export function SettingsWindow() {
                 />
               </div>
 
+              {config.ui.showBall && (
               <div
                 className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${rowCls}`}
               >
@@ -1712,7 +1969,30 @@ export function SettingsWindow() {
                   }
                 />
               </div>
+              )}
 
+              <div
+                className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${rowCls}`}
+              >
+                <div>
+                  <div className={`text-[13px] ${titleCls}`}>开机自动启动</div>
+                  <div className={`text-[11px] ${mutedCls}`}>
+                    开机后自动在系统托盘后台静默常驻
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={config.ui.autostart}
+                  onChange={(checked) =>
+                    commitConfig({
+                      ...config,
+                      ui: { ...config.ui, autostart: checked },
+                    })
+                  }
+                />
+              </div>
+
+              {config.enableAi && (
+              <>
               <div
                 className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${rowCls}`}
               >
@@ -1796,26 +2076,6 @@ export function SettingsWindow() {
                     commitConfig({
                       ...config,
                       ui: { ...config.ui, showSearchSources: checked },
-                    })
-                  }
-                />
-              </div>
-
-              <div
-                className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 ${rowCls}`}
-              >
-                <div>
-                  <div className={`text-[13px] ${titleCls}`}>开机自动启动</div>
-                  <div className={`text-[11px] ${mutedCls}`}>
-                    开机后自动在系统托盘后台静默常驻
-                  </div>
-                </div>
-                <ToggleSwitch
-                  checked={config.ui.autostart}
-                  onChange={(checked) =>
-                    commitConfig({
-                      ...config,
-                      ui: { ...config.ui, autostart: checked },
                     })
                   }
                 />
@@ -1920,6 +2180,8 @@ export function SettingsWindow() {
                   ))}
                 </div>
               </div>
+              </>
+              )}
             </div>
           )}
         </div>

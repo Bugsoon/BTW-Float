@@ -32,6 +32,8 @@ pub struct HotkeyConfig {
     pub mouse_toggle: String,
     pub capture_region: String,
     pub capture_window: String,
+    #[serde(default = "default_pin_clipboard")]
+    pub pin_clipboard: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,7 +50,7 @@ pub struct MousePriorityConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiConfig {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_show_ball")]
     pub show_ball: bool,
     pub ball_x: Option<i32>,
     pub ball_y: Option<i32>,
@@ -73,6 +75,8 @@ pub struct UiConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    #[serde(default = "default_enable_ai")]
+    pub enable_ai: bool,
     pub providers: Vec<ProviderConfig>,
     pub active_provider_id: String,
     pub active_model_id: String,
@@ -83,8 +87,16 @@ pub struct AppConfig {
     pub ui: UiConfig,
 }
 
+fn default_enable_ai() -> bool {
+    !cfg!(feature = "lite")
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_show_ball() -> bool {
+    !cfg!(feature = "lite")
 }
 
 fn default_freshness() -> u64 {
@@ -92,7 +104,19 @@ fn default_freshness() -> u64 {
 }
 
 fn default_mouse_toggle() -> String {
-    "XButton1/XButton2".to_string()
+    if cfg!(feature = "lite") {
+        String::new()
+    } else {
+        "XButton1/XButton2".to_string()
+    }
+}
+
+fn default_pin_clipboard() -> String {
+    if cfg!(feature = "lite") {
+        "F3".to_string()
+    } else {
+        "Alt+T".to_string()
+    }
 }
 
 fn default_blacklist() -> Vec<String> {
@@ -120,7 +144,7 @@ impl Default for MousePriorityConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            show_ball: true,
+            show_ball: default_show_ball(),
             ball_x: None,
             ball_y: None,
             ball_auto_hide_edge: true,
@@ -138,6 +162,7 @@ impl Default for UiConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            enable_ai: default_enable_ai(),
             providers: vec![ProviderConfig {
                 id: "openai-compat".to_string(),
                 name: "OpenAI 兼容接口".to_string(),
@@ -161,10 +186,23 @@ impl Default for AppConfig {
             active_provider_id: "openai-compat".to_string(),
             active_model_id: "gpt-4o-mini".to_string(),
             hotkeys: HotkeyConfig {
-                toggle_popup: "Alt+Space".to_string(),
-                mouse_toggle: "XButton1/XButton2".to_string(),
-                capture_region: "Alt+A".to_string(),
-                capture_window: "Alt+S".to_string(),
+                toggle_popup: if cfg!(feature = "lite") {
+                    String::new()
+                } else {
+                    "Alt+Space".to_string()
+                },
+                mouse_toggle: default_mouse_toggle(),
+                capture_region: if cfg!(feature = "lite") {
+                    "F1".to_string()
+                } else {
+                    "Alt+A".to_string()
+                },
+                capture_window: if cfg!(feature = "lite") {
+                    String::new()
+                } else {
+                    "Alt+S".to_string()
+                },
+                pin_clipboard: default_pin_clipboard(),
             },
             mouse_priority: MousePriorityConfig::default(),
             ui: UiConfig::default(),
@@ -294,18 +332,32 @@ mod tests {
     use super::{AppConfig, UiConfig};
 
     #[test]
-    fn default_config_shows_ball_while_staying_background_resident() {
+    fn default_config_matches_edition_defaults() {
         let cfg = AppConfig::default();
-        assert!(cfg.ui.show_ball);
+        if cfg!(feature = "lite") {
+            assert!(!cfg.enable_ai);
+            assert!(!cfg.ui.show_ball);
+            assert_eq!(cfg.hotkeys.capture_region, "F1");
+            assert_eq!(cfg.hotkeys.pin_clipboard, "F3");
+        } else {
+            assert!(cfg.enable_ai);
+            assert!(cfg.ui.show_ball);
+            assert_eq!(cfg.hotkeys.capture_region, "Alt+A");
+            assert_eq!(cfg.hotkeys.pin_clipboard, "Alt+T");
+        }
     }
 
     #[test]
-    fn ui_config_deserializes_missing_show_ball_as_true_and_preserves_false() {
+    fn ui_config_deserializes_missing_show_ball_per_edition_and_preserves_explicit() {
         let without_field: UiConfig = serde_json::from_str("{}").expect("valid empty UiConfig");
-        assert!(without_field.show_ball);
+        assert_eq!(without_field.show_ball, !cfg!(feature = "lite"));
 
         let with_false: UiConfig =
             serde_json::from_str(r#"{"showBall": false}"#).expect("valid UiConfig with showBall");
         assert!(!with_false.show_ball);
+
+        let with_true: UiConfig =
+            serde_json::from_str(r#"{"showBall": true}"#).expect("valid UiConfig with showBall");
+        assert!(with_true.show_ball);
     }
 }

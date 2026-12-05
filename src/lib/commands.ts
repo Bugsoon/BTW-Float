@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
+  CaptureAction,
   ChatStreamRequest,
   FetchModelsResponse,
+  FrozenCaptureMeta,
   HotkeyBindResult,
   PopupPrefillPayload,
 } from "../types/app";
@@ -42,6 +44,15 @@ export const openSettings = () => invoke<void>("open_settings");
 export const setMouseRecording = (recording: boolean) =>
   invoke<void>("set_mouse_recording", { recording });
 
+export const setKeyboardRecording = (recording: boolean) =>
+  invoke<void>("set_keyboard_recording", { recording });
+
+export const getHotkeyStatus = () =>
+  invoke<HotkeyBindResult[]>("get_hotkey_status");
+
+export const suggestAvailableHotkey = (action: string) =>
+  invoke<string | null>("suggest_available_hotkey", { action });
+
 export const listRunningProcesses = () =>
   invoke<string[]>("list_running_processes");
 
@@ -53,20 +64,27 @@ export const startRegionCapture = () => invoke<void>("start_region_capture_cmd")
 export const captureActiveWindow = () =>
   invoke<void>("capture_active_window_cmd");
 
-export const getFrozenCapturePreview = () =>
-  invoke<string | null>("get_frozen_capture_preview");
+export const getFrozenCaptureMeta = () =>
+  invoke<FrozenCaptureMeta | null>("get_frozen_capture_meta");
 
-export const finishRegionCapture = (
+export const getFrozenCaptureBmp = () =>
+  invoke<ArrayBuffer>("get_frozen_capture_bmp");
+
+export const completeRegionCapture = (
+  action: CaptureAction,
   xRatio: number,
   yRatio: number,
   wRatio: number,
-  hRatio: number
+  hRatio: number,
+  annotatedPngBase64?: string | null
 ) =>
-  invoke<void>("finish_region_capture", {
+  invoke<void>("complete_region_capture", {
+    action,
     xRatio,
     yRatio,
     wRatio,
     hRatio,
+    annotatedPngBase64: annotatedPngBase64 ?? null,
   });
 
 export const cancelRegionCapture = () => invoke<void>("cancel_region_capture");

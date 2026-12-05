@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use tauri::{
     image::Image,
     menu::{CheckMenuItem, CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager,
 };
 
@@ -13,6 +13,8 @@ const TRAY_ICON_LIGHT_PNG: &[u8] = include_bytes!("../icons/tray-light.png");
 pub const MENU_TOGGLE_POPUP: &str = "tray_toggle_popup";
 pub const MENU_CAPTURE_REGION: &str = "tray_capture_region";
 pub const MENU_CAPTURE_WINDOW: &str = "tray_capture_window";
+pub const MENU_PIN_CLIPBOARD: &str = "tray_pin_clipboard";
+pub const MENU_TOGGLE_PINS: &str = "tray_toggle_pins";
 pub const MENU_TOGGLE_BALL: &str = "tray_toggle_ball";
 pub const MENU_TOGGLE_AUTOSTART: &str = "tray_toggle_autostart";
 pub const MENU_OPEN_SETTINGS: &str = "tray_open_settings";
@@ -33,16 +35,18 @@ fn tray_handles() -> &'static Mutex<Option<TrayMenuHandles>> {
 fn build_context_menu_with_handles(
     app: &AppHandle,
 ) -> tauri::Result<(Menu<tauri::Wry>, TrayMenuHandles)> {
-    let (show_ball_checked, autostart_checked) = {
+    let (enable_ai, show_ball_checked, autostart_checked) = {
         let state = app.state::<AppState>();
         let cfg = state.config.lock();
-        (cfg.ui.show_ball, cfg.ui.autostart)
+        (cfg.enable_ai, cfg.ui.show_ball, cfg.ui.autostart)
     };
 
-    let toggle_popup = MenuItemBuilder::with_id(MENU_TOGGLE_POPUP, "呼出 / 收起胶囊问答").build(app)?;
-    let capture_region = MenuItemBuilder::with_id(MENU_CAPTURE_REGION, "框选截屏提问").build(app)?;
-    let capture_window =
-        MenuItemBuilder::with_id(MENU_CAPTURE_WINDOW, "截取当前窗口提问").build(app)?;
+    let capture_region =
+        MenuItemBuilder::with_id(MENU_CAPTURE_REGION, "区域截图 / 标注贴图").build(app)?;
+    let pin_clipboard =
+        MenuItemBuilder::with_id(MENU_PIN_CLIPBOARD, "贴剪贴板图片到桌面").build(app)?;
+    let toggle_pins =
+        MenuItemBuilder::with_id(MENU_TOGGLE_PINS, "暂隐 / 恢复所有贴图").build(app)?;
     let toggle_ball = CheckMenuItemBuilder::with_id(MENU_TOGGLE_BALL, "显示桌面悬浮球")
         .checked(show_ball_checked)
         .build(app)?;
@@ -53,10 +57,22 @@ fn build_context_menu_with_handles(
     let open_settings = MenuItemBuilder::with_id(MENU_OPEN_SETTINGS, "设置...").build(app)?;
     let quit = MenuItemBuilder::with_id(MENU_QUIT, "退出 BTW-Float").build(app)?;
 
-    let menu = MenuBuilder::new(app)
-        .item(&toggle_popup)
+    let mut builder = MenuBuilder::new(app);
+    if enable_ai {
+        let toggle_popup =
+            MenuItemBuilder::with_id(MENU_TOGGLE_POPUP, "呼出 / 收起胶囊问答").build(app)?;
+        builder = builder.item(&toggle_popup);
+    }
+    builder = builder
         .item(&capture_region)
-        .item(&capture_window)
+        .item(&pin_clipboard)
+        .item(&toggle_pins);
+    if enable_ai {
+        let capture_window =
+            MenuItemBuilder::with_id(MENU_CAPTURE_WINDOW, "截取当前窗口提问").build(app)?;
+        builder = builder.item(&capture_window);
+    }
+    let menu = builder
         .separator()
         .item(&toggle_ball)
         .item(&toggle_autostart)
@@ -98,6 +114,12 @@ pub fn handle_menu_event(app: &AppHandle, id: &str) {
         MENU_TOGGLE_POPUP => window_mgr::toggle_popup(app, false),
         MENU_CAPTURE_REGION => window_mgr::start_region_capture(app),
         MENU_CAPTURE_WINDOW => window_mgr::capture_active_window_and_ask(app),
+        MENU_PIN_CLIPBOARD => {
+            let _ = window_mgr::pin_clipboard_image(app);
+        }
+        MENU_TOGGLE_PINS => {
+            window_mgr::toggle_all_pins_visibility();
+        }
         MENU_TOGGLE_BALL => {
             let _ = window_mgr::toggle_ball_visibility(app);
         }
@@ -118,14 +140,48 @@ pub fn build_tray_ball_icon() -> tauri::Result<Image<'static>> {
     Image::from_bytes(TRAY_ICON_LIGHT_PNG)
 }
 
+pub fn rebuild_tray_menu(app: &AppHandle) {
+    let enable_ai = app.state::<AppState>().config.lock().enable_ai;
+    if let Some(tray) = app.tray_by_id("btw-tray") {
+        if let Ok((menu, handles)) = build_context_menu_with_handles(app) {
+            *tray_handles().lock() = Some(handles);
+            let _ = tray.set_menu(Some(menu));
+            let _ = tray.set_show_menu_on_left_click(enable_ai);
+            let _ = tray.set_tooltip(Some(if enable_ai {
+                "BTW-Float"
+            } else {
+                "BTW-Float 截图贴图（左键截图 / 右键菜单）"
+            }));
+        }
+    }
+}
+
 pub fn init_tray(app: &AppHandle) -> tauri::Result<()> {
+    let enable_ai = app.state::<AppState>().config.lock().enable_ai;
     let (menu, handles) = build_context_menu_with_handles(app)?;
     *tray_handles().lock() = Some(handles);
 
     let mut builder = TrayIconBuilder::with_id("btw-tray")
-        .tooltip("BTW-Float")
+        .tooltip(if enable_ai {
+            "BTW-Float"
+        } else {
+            "BTW-Float 截图贴图（左键截图 / 右键菜单）"
+        })
         .menu(&menu)
-        .show_menu_on_left_click(true);
+        .show_menu_on_left_click(enable_ai)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if !app.state::<AppState>().config.lock().enable_ai {
+                    window_mgr::start_region_capture(app);
+                }
+            }
+        });
 
     if let Some(icon) = build_tray_ball_icon()
         .ok()

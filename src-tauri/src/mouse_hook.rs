@@ -10,6 +10,7 @@ pub enum HotkeyAction {
     TogglePopup,
     CaptureRegion,
     CaptureWindow,
+    PinClipboard,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

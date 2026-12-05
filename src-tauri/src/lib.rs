@@ -4,6 +4,7 @@ mod config;
 mod hotkey;
 mod llm;
 mod mouse_hook;
+mod pin_window;
 mod search;
 mod selection;
 mod tray;
@@ -32,9 +33,16 @@ fn save_app_config(
     save_config(&new_config)?;
     win_native::apply_autostart(new_config.ui.autostart);
     let show_ball = new_config.ui.show_ball;
+    let enable_ai = new_config.enable_ai;
     {
         let mut guard = state.config.lock();
         *guard = new_config.clone();
+    }
+
+    if enable_ai {
+        clipboard_watch::start_clipboard_watcher();
+    } else if state.popup_open.load(Ordering::SeqCst) {
+        window_mgr::hide_popup_and_clear(&app);
     }
 
     if let Some(ball) = app.get_webview_window("ball") {
@@ -46,7 +54,7 @@ fn save_app_config(
         }
     }
     window_mgr::refresh_app_suppression(&app);
-    tray::sync_tray_state(&app);
+    tray::rebuild_tray_menu(&app);
 
     let bind_results = hotkey::apply_all_hotkeys(&app, &new_config);
     let _ = app.emit("config:updated", &new_config);
@@ -134,6 +142,21 @@ fn set_mouse_recording(recording: bool) {
 }
 
 #[tauri::command]
+fn set_keyboard_recording(app: AppHandle, recording: bool) {
+    hotkey::set_keyboard_shortcuts_enabled(&app, !recording);
+}
+
+#[tauri::command]
+fn get_hotkey_status(app: AppHandle) -> Vec<HotkeyBindResult> {
+    hotkey::get_hotkey_status(&app)
+}
+
+#[tauri::command]
+fn suggest_available_hotkey(app: AppHandle, action: String) -> Option<String> {
+    hotkey::suggest_available_hotkey(&app, &action)
+}
+
+#[tauri::command]
 fn list_running_processes() -> Vec<String> {
     win_native::list_running_process_names()
 }
@@ -154,24 +177,51 @@ fn capture_active_window_cmd(app: AppHandle) {
 }
 
 #[tauri::command]
-fn get_frozen_capture_preview() -> Option<String> {
-    capture::get_frozen_preview()
+fn get_frozen_capture_meta(state: State<'_, AppState>) -> Option<capture::FrozenCaptureMeta> {
+    let enable_ai = state.config.lock().enable_ai;
+    capture::get_frozen_meta(enable_ai)
 }
 
 #[tauri::command]
-fn finish_region_capture(
+fn get_frozen_capture_bmp() -> tauri::ipc::Response {
+    let bytes = capture::get_frozen_bmp_bytes().unwrap_or_default();
+    tauri::ipc::Response::new(bytes)
+}
+
+#[tauri::command]
+fn complete_region_capture(
     app: AppHandle,
+    action: String,
     x_ratio: f64,
     y_ratio: f64,
     w_ratio: f64,
     h_ratio: f64,
+    annotated_png_base64: Option<String>,
 ) {
-    window_mgr::finish_region_capture(&app, x_ratio, y_ratio, w_ratio, h_ratio);
+    window_mgr::complete_region_capture(
+        &app,
+        action,
+        x_ratio,
+        y_ratio,
+        w_ratio,
+        h_ratio,
+        annotated_png_base64,
+    );
 }
 
 #[tauri::command]
 fn cancel_region_capture(app: AppHandle) {
     window_mgr::cancel_region_capture(&app);
+}
+
+#[tauri::command]
+fn pin_clipboard_image_cmd(app: AppHandle) -> bool {
+    window_mgr::pin_clipboard_image(&app)
+}
+
+#[tauri::command]
+fn toggle_all_pins_cmd() {
+    window_mgr::toggle_all_pins_visibility();
 }
 
 #[tauri::command]
@@ -233,8 +283,10 @@ pub fn run() {
             window_mgr::init_windows(&handle);
             window_mgr::start_foreground_watcher(&handle);
 
-            // Start 60s fresh clipboard image watcher
-            clipboard_watch::start_clipboard_watcher();
+            // Start 90s fresh clipboard image watcher only when AI mode is enabled
+            if initial_cfg.enable_ai {
+                clipboard_watch::start_clipboard_watcher();
+            }
 
             // Start Win32 low-level mouse side button hook
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<MouseHookEvent>();
@@ -275,13 +327,19 @@ pub fn run() {
             show_ball_menu,
             open_settings,
             set_mouse_recording,
+            set_keyboard_recording,
+            get_hotkey_status,
+            suggest_available_hotkey,
             list_running_processes,
             take_pending_prefill,
             start_region_capture_cmd,
             capture_active_window_cmd,
-            get_frozen_capture_preview,
-            finish_region_capture,
+            get_frozen_capture_meta,
+            get_frozen_capture_bmp,
+            complete_region_capture,
             cancel_region_capture,
+            pin_clipboard_image_cmd,
+            toggle_all_pins_cmd,
             fetch_provider_models,
             start_chat_stream,
             abort_chat_stream,

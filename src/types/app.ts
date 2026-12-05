@@ -23,6 +23,7 @@ export interface HotkeyConfig {
   mouseToggle: string;
   captureRegion: string;
   captureWindow: string;
+  pinClipboard: string;
 }
 
 export interface MousePriorityConfig {
@@ -46,6 +47,7 @@ export interface UiConfig {
 }
 
 export interface AppConfig {
+  enableAi: boolean;
   providers: ProviderConfig[];
   activeProviderId: string;
   activeModelId: string;
@@ -53,6 +55,19 @@ export interface AppConfig {
   mousePriority: MousePriorityConfig;
   ui: UiConfig;
 }
+
+export interface FrozenCaptureMeta {
+  version: number;
+  monitorX: number;
+  monitorY: number;
+  monitorW: number;
+  monitorH: number;
+  imageWidth: number;
+  imageHeight: number;
+  enableAi: boolean;
+}
+
+export type CaptureAction = "copy" | "pin" | "save" | "ask_ai";
 
 export interface PopupPrefillPayload {
   text?: string | null;

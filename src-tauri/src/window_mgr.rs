@@ -82,6 +82,8 @@ pub struct AppState {
     pub pending_prefill: Mutex<Option<PopupPrefillPayload>>,
     pub ball_dock: Mutex<BallDockState>,
     pub ball_anim_gen: AtomicU64,
+    pub capture_active: AtomicBool,
+    pub hotkey_status: Mutex<Vec<hotkey::HotkeyBindResult>>,
     pub suppressed_by_app: AtomicBool,
     pub explicit_exit: AtomicBool,
 }
@@ -98,6 +100,8 @@ impl AppState {
             pending_prefill: Mutex::new(None),
             ball_dock: Mutex::new(BallDockState::default()),
             ball_anim_gen: AtomicU64::new(0),
+            capture_active: AtomicBool::new(false),
+            hotkey_status: Mutex::new(Vec::new()),
             suppressed_by_app: AtomicBool::new(false),
             explicit_exit: AtomicBool::new(false),
         }
@@ -108,6 +112,7 @@ pub fn request_app_exit(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.explicit_exit.store(true, Ordering::SeqCst);
     state.streams.abort_all();
+    crate::pin_window::close_all_pins();
     app.exit(0);
 }
 
@@ -116,6 +121,10 @@ pub fn wake_from_second_instance(app: &AppHandle) {
         return;
     }
     let state = app.state::<AppState>();
+    if !state.config.lock().enable_ai {
+        start_region_capture(app);
+        return;
+    }
     if state.popup_open.load(Ordering::SeqCst) {
         let app_for_main = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -213,7 +222,12 @@ pub fn init_windows(app: &AppHandle) {
                             }
                         }
                         BallInputEvent::LeftClick => {
-                            toggle_popup(&ball_app, true);
+                            let enable_ai = ball_app.state::<AppState>().config.lock().enable_ai;
+                            if enable_ai {
+                                toggle_popup(&ball_app, true);
+                            } else {
+                                start_region_capture(&ball_app);
+                            }
                         }
                         BallInputEvent::RightClick => {
                             let app_for_menu = ball_app.clone();
@@ -314,6 +328,9 @@ pub fn init_windows(app: &AppHandle) {
             _ => {}
         });
     }
+
+    // Keep capture window lazily created on first capture (then hidden & reused)
+    // to avoid concurrent WebView2 STA initialization contention during app startup.
 }
 
 pub fn toggle_popup(app: &AppHandle, from_ball: bool) {
@@ -568,37 +585,95 @@ fn restore_ball_after_capture(app: &AppHandle) {
     }
 }
 
-/// Launches the full-monitor frozen region selection overlay (`capture` window, created on-demand & destroyed after crop).
-pub fn start_region_capture(app: &AppHandle) {
+fn build_capture_window(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(existing) = app.get_webview_window("capture") {
-        let _ = existing.set_focus();
-        return;
+        return Some(existing);
     }
 
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        let (cx, cy) = win_native::get_cursor_pos();
-        hide_own_windows_for_capture(&handle);
-
-        let Some((mx, my, mw, mh)) = capture::freeze_monitor_at_point(cx, cy) else {
-            restore_ball_after_capture(&handle);
-            return;
-        };
-
-        if WebviewWindowBuilder::new(
-            &handle,
-            "capture",
-            WebviewUrl::App("index.html".into()),
-        )
+    let win = WebviewWindowBuilder::new(app, "capture", WebviewUrl::App("index.html".into()))
         .title("BTW-Float Region Capture")
         .decorations(false)
         .resizable(false)
         .always_on_top(true)
         .skip_taskbar(true)
+        .shadow(false)
         .visible(false)
         .build()
-        .is_ok()
-        {
+        .ok()?;
+
+    if let Ok(hwnd) = win.hwnd() {
+        let hwnd_raw = hwnd.0 as isize;
+        let _ = app.run_on_main_thread(move || {
+            win_native::install_tool_window_style_lock(hwnd_raw);
+        });
+    }
+
+    let close_app = app.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            let explicit = close_app
+                .state::<AppState>()
+                .explicit_exit
+                .load(Ordering::SeqCst);
+            if !explicit {
+                api.prevent_close();
+                cancel_region_capture(&close_app);
+            }
+        }
+    });
+
+    Some(win)
+}
+
+fn hide_capture_overlay_and_restore(app: &AppHandle) {
+    app.state::<AppState>()
+        .capture_active
+        .store(false, Ordering::SeqCst);
+
+    let h_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(cwin) = h_main.get_webview_window("capture") {
+            let _ = cwin.emit("capture:reset", ());
+            let _ = cwin.hide();
+        }
+        restore_ball_after_capture(&h_main);
+    });
+}
+
+/// Launches the full-monitor frozen region selection overlay (reusing the pre-warmed `capture` window).
+pub fn start_region_capture(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state
+        .capture_active
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        if let Some(existing) = app.get_webview_window("capture") {
+            let _ = existing.set_focus();
+        }
+        return;
+    }
+
+    let enable_ai = state.config.lock().enable_ai;
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let (cx, cy) = win_native::get_cursor_pos();
+        hide_own_windows_for_capture(&handle);
+
+        let Some(meta) = capture::freeze_monitor_at_point(cx, cy, enable_ai) else {
+            handle
+                .state::<AppState>()
+                .capture_active
+                .store(false, Ordering::SeqCst);
+            restore_ball_after_capture(&handle);
+            return;
+        };
+
+        if build_capture_window(&handle).is_some() {
+            let mx = meta.monitor_x;
+            let my = meta.monitor_y;
+            let mw = meta.monitor_w;
+            let mh = meta.monitor_h;
             let h_main = handle.clone();
             let _ = handle.run_on_main_thread(move || {
                 if let Some(cwin) = h_main.get_webview_window("capture") {
@@ -607,6 +682,7 @@ pub fn start_region_capture(app: &AppHandle) {
                     }
                     let _ = cwin.set_position(Position::Physical(PhysicalPosition::new(mx, my)));
                     let _ = cwin.set_size(Size::Physical(PhysicalSize::new(mw as u32, mh as u32)));
+                    let _ = cwin.emit("capture:ready", &meta);
                     let _ = cwin.show();
                     if let Ok(hwnd) = cwin.hwnd() {
                         win_native::show_and_focus_popup(hwnd.0 as isize);
@@ -616,44 +692,97 @@ pub fn start_region_capture(app: &AppHandle) {
             });
         } else {
             capture::clear_frozen_capture();
+            handle
+                .state::<AppState>()
+                .capture_active
+                .store(false, Ordering::SeqCst);
             restore_ball_after_capture(&handle);
         }
     });
 }
 
-pub fn finish_region_capture(
+/// Unified region-capture exit handler supporting `copy`, `pin`, `save`, and `ask_ai`.
+/// When `annotated_png_base64` is provided (from Phase 3 annotation canvas), uses that 1:1 physical PNG;
+/// otherwise performs a lossless zero-reencode crop directly on the frozen monitor bitmap.
+pub fn complete_region_capture(
     app: &AppHandle,
+    action: String,
     x_ratio: f64,
     y_ratio: f64,
     w_ratio: f64,
     h_ratio: f64,
+    annotated_png_base64: Option<String>,
 ) {
-    let cropped = capture::crop_frozen_by_ratio(x_ratio, y_ratio, w_ratio, h_ratio);
-    if let Some(cwin) = app.get_webview_window("capture") {
-        let _ = cwin.close();
-    }
-    restore_ball_after_capture(app);
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let extracted = if let Some(b64) = annotated_png_base64 {
+            let rect = capture::resolve_frozen_physical_rect(x_ratio, y_ratio, w_ratio, h_ratio, true);
+            capture::decode_base64_png(&b64).and_then(|(png_bytes, rgb)| {
+                rect.map(|r| (rgb, Some(png_bytes), r))
+            })
+        } else {
+            capture::crop_frozen_rgb(x_ratio, y_ratio, w_ratio, h_ratio, true)
+                .map(|(rgb, rect)| (rgb, None, rect))
+        };
 
-    if let Some(data_url) = cropped {
-        open_popup_with_prefill(
-            app,
-            false,
-            Some(PopupPrefillPayload {
-                text: None,
-                image: Some(data_url),
-                source: Some("region_capture".to_string()),
-                auto_submit: false,
-            }),
-        );
-    }
+        hide_capture_overlay_and_restore(&handle);
+
+        let Some((rgb, png_opt, screen_rect)) = extracted else {
+            return;
+        };
+
+        match action.as_str() {
+            "copy" => {
+                // Intentionally writes to OS clipboard without suppressing WM_CLIPBOARDUPDATE
+                // so the AI freshness timer refreshes as expected.
+                let _ = clipboard_watch::write_image_to_clipboard(&rgb, png_opt.as_deref());
+            }
+            "save" => {
+                // Passes through memory only (never touches clipboard -> never triggers AI freshness).
+                let png_bytes = png_opt.or_else(|| capture::encode_rgb_to_png_bytes(&rgb));
+                if let Some(bytes) = png_bytes {
+                    let _ = capture::save_png_with_dialog(&bytes);
+                }
+            }
+            "pin" => {
+                // Passes through memory only (never touches clipboard -> never triggers AI freshness).
+                crate::pin_window::create_pin_window(&handle, rgb, screen_rect);
+            }
+            "ask_ai" => {
+                if !handle.state::<AppState>().config.lock().enable_ai {
+                    return;
+                }
+                // Consume any older clipboard image so it won't re-attach on next popup open.
+                clipboard_watch::mark_current_clipboard_consumed();
+                if let Some(data_url) = clipboard_watch::encode_rgb_to_jpeg_data_url(rgb, 1920, 88) {
+                    open_popup_with_prefill(
+                        &handle,
+                        false,
+                        Some(PopupPrefillPayload {
+                            text: None,
+                            image: Some(data_url),
+                            source: Some("region_capture".to_string()),
+                            auto_submit: false,
+                        }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    });
 }
 
 pub fn cancel_region_capture(app: &AppHandle) {
     capture::clear_frozen_capture();
-    if let Some(cwin) = app.get_webview_window("capture") {
-        let _ = cwin.close();
-    }
-    restore_ball_after_capture(app);
+    hide_capture_overlay_and_restore(app);
+}
+
+pub fn pin_clipboard_image(app: &AppHandle) -> bool {
+    crate::pin_window::pin_clipboard_image(app)
+}
+
+pub fn toggle_all_pins_visibility() {
+    crate::pin_window::toggle_all_pins_visibility();
 }
 
 /// Captures the currently active foreground window and immediately opens the capsule with the image attached.
