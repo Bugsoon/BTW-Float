@@ -189,6 +189,11 @@ fn get_frozen_capture_bmp() -> tauri::ipc::Response {
 }
 
 #[tauri::command]
+fn reveal_capture_window(app: AppHandle, version: u64) {
+    window_mgr::reveal_capture_window(&app, version);
+}
+
+#[tauri::command]
 fn complete_region_capture(
     app: AppHandle,
     action: String,
@@ -336,6 +341,7 @@ pub fn run() {
             capture_active_window_cmd,
             get_frozen_capture_meta,
             get_frozen_capture_bmp,
+            reveal_capture_window,
             complete_region_capture,
             cancel_region_capture,
             pin_clipboard_image_cmd,

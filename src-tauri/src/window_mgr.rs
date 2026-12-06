@@ -83,6 +83,7 @@ pub struct AppState {
     pub ball_dock: Mutex<BallDockState>,
     pub ball_anim_gen: AtomicU64,
     pub capture_active: AtomicBool,
+    pub capture_shown_version: AtomicU64,
     pub hotkey_status: Mutex<Vec<hotkey::HotkeyBindResult>>,
     pub suppressed_by_app: AtomicBool,
     pub explicit_exit: AtomicBool,
@@ -101,6 +102,7 @@ impl AppState {
             ball_dock: Mutex::new(BallDockState::default()),
             ball_anim_gen: AtomicU64::new(0),
             capture_active: AtomicBool::new(false),
+            capture_shown_version: AtomicU64::new(0),
             hotkey_status: Mutex::new(Vec::new()),
             suppressed_by_app: AtomicBool::new(false),
             explicit_exit: AtomicBool::new(false),
@@ -559,17 +561,24 @@ pub fn set_popup_pin(app: &AppHandle, pinned: bool) {
     state.popup_pinned.store(pinned, Ordering::SeqCst);
 }
 
-///Temporarily hides BTW's own windows synchronously via Win32 + DwmFlush so screenshots never include BTW.
+/// Temporarily hides BTW's own visible windows synchronously via Win32 + DwmFlush so screenshots never include BTW.
 fn hide_own_windows_for_capture(app: &AppHandle) {
+    let mut hid_any = false;
     if app.state::<AppState>().popup_open.load(Ordering::SeqCst) {
         hide_popup_and_clear(app);
+        hid_any = true;
     }
     if let Some(ball) = app.get_webview_window("ball") {
-        if let Ok(hwnd) = ball.hwnd() {
-            win_native::hide_hwnd_now(hwnd.0 as isize);
+        if ball.is_visible().unwrap_or(false) {
+            if let Ok(hwnd) = ball.hwnd() {
+                win_native::hide_hwnd_now(hwnd.0 as isize);
+                hid_any = true;
+            }
         }
     }
-    capture::wait_dwm_flush();
+    if hid_any {
+        capture::wait_dwm_flush();
+    }
 }
 
 fn restore_ball_after_capture(app: &AppHandle) {
@@ -593,6 +602,7 @@ fn build_capture_window(app: &AppHandle) -> Option<WebviewWindow> {
     let win = WebviewWindowBuilder::new(app, "capture", WebviewUrl::App("index.html".into()))
         .title("BTW-Float Region Capture")
         .decorations(false)
+        .transparent(true)
         .resizable(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -640,7 +650,45 @@ fn hide_capture_overlay_and_restore(app: &AppHandle) {
     });
 }
 
-/// Launches the full-monitor frozen region selection overlay (reusing the pre-warmed `capture` window).
+/// Reveals the hidden `capture` overlay only after the frontend has decoded and mounted the frozen frame,
+/// eliminating any white/black flash when pressing the screenshot hotkey.
+pub fn reveal_capture_window(app: &AppHandle, version: u64) {
+    let state = app.state::<AppState>();
+    if !state.capture_active.load(Ordering::SeqCst) {
+        return;
+    }
+    let prev = state.capture_shown_version.load(Ordering::SeqCst);
+    if version <= prev {
+        return;
+    }
+    if state
+        .capture_shown_version
+        .compare_exchange(prev, version, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let h_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !h_main
+            .state::<AppState>()
+            .capture_active
+            .load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if let Some(cwin) = h_main.get_webview_window("capture") {
+            let _ = cwin.show();
+            if let Ok(hwnd) = cwin.hwnd() {
+                win_native::show_and_focus_popup(hwnd.0 as isize);
+            }
+            let _ = cwin.set_focus();
+        }
+    });
+}
+
+/// Launches the full-monitor frozen region selection overlay (reusing the `capture` window without flashing).
 pub fn start_region_capture(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state
@@ -674,6 +722,7 @@ pub fn start_region_capture(app: &AppHandle) {
             let my = meta.monitor_y;
             let mw = meta.monitor_w;
             let mh = meta.monitor_h;
+            let ver = meta.version;
             let h_main = handle.clone();
             let _ = handle.run_on_main_thread(move || {
                 if let Some(cwin) = h_main.get_webview_window("capture") {
@@ -682,13 +731,16 @@ pub fn start_region_capture(app: &AppHandle) {
                     }
                     let _ = cwin.set_position(Position::Physical(PhysicalPosition::new(mx, my)));
                     let _ = cwin.set_size(Size::Physical(PhysicalSize::new(mw as u32, mh as u32)));
+                    // Notify frontend while hidden; frontend decodes BMP and calls `reveal_capture_window`.
                     let _ = cwin.emit("capture:ready", &meta);
-                    let _ = cwin.show();
-                    if let Ok(hwnd) = cwin.hwnd() {
-                        win_native::show_and_focus_popup(hwnd.0 as isize);
-                    }
-                    let _ = cwin.set_focus();
                 }
+            });
+
+            // Safety fallback in case cold first-load takes longer than usual
+            let h_fallback = handle.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(900));
+                reveal_capture_window(&h_fallback, ver);
             });
         } else {
             capture::clear_frozen_capture();

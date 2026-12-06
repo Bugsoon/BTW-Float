@@ -70,6 +70,9 @@ export const getFrozenCaptureMeta = () =>
 export const getFrozenCaptureBmp = () =>
   invoke<ArrayBuffer>("get_frozen_capture_bmp");
 
+export const revealCaptureWindow = (version: number) =>
+  invoke<void>("reveal_capture_window", { version });
+
 export const completeRegionCapture = (
   action: CaptureAction,
   xRatio: number,

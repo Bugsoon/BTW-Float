@@ -29,6 +29,7 @@ import {
   completeRegionCapture,
   getFrozenCaptureBmp,
   getFrozenCaptureMeta,
+  revealCaptureWindow,
 } from "../lib/commands";
 import type { CaptureAction, FrozenCaptureMeta } from "../types/app";
 
@@ -221,17 +222,35 @@ export function CaptureWindow() {
       try {
         const buf = await getFrozenCaptureBmp();
         if (!buf || buf.byteLength === 0) {
+          void revealCaptureWindow(incomingMeta.version);
           return;
         }
         const blob = new Blob([buf], { type: "image/bmp" });
         const nextUrl = URL.createObjectURL(blob);
+
+        // Pre-decode lossless bitmap offscreen before revealing the transparent overlay window
+        const preloader = new Image();
+        preloader.src = nextUrl;
+        await preloader.decode().catch(() => {});
+
         if (objectUrlRef.current) {
           URL.revokeObjectURL(objectUrlRef.current);
         }
         objectUrlRef.current = nextUrl;
         setPreviewUrl(nextUrl);
+
+        // Allow React & WebView2 compositor to commit the decoded frame before showing HWND
+        await Promise.race([
+          new Promise<void>((resolve) =>
+            window.requestAnimationFrame(() =>
+              window.requestAnimationFrame(() => resolve())
+            )
+          ),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 28)),
+        ]);
+        void revealCaptureWindow(incomingMeta.version);
       } catch {
-        // Ignore transient decode failure on rapid cancel
+        void revealCaptureWindow(incomingMeta.version);
       }
     },
     [resetAllState, revokeCurrentPreview]
@@ -824,7 +843,7 @@ export function CaptureWindow() {
 
   return (
     <div
-      className="relative h-screen w-screen cursor-crosshair overflow-hidden bg-black select-none"
+      className="relative h-screen w-screen cursor-crosshair overflow-hidden bg-transparent select-none"
       onMouseDown={handleBackdropMouseDown}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -839,11 +858,12 @@ export function CaptureWindow() {
         />
       )}
 
-      {/* Dim overlay when no selection exists */}
-      {!rect && <div className="pointer-events-none absolute inset-0 bg-black/35" />}
+      {/* Dim overlay & top instruction pill (rendered only once frozen frame is ready so zero flash occurs) */}
+      {previewUrl && !rect && (
+        <div className="pointer-events-none absolute inset-0 bg-black/35" />
+      )}
 
-      {/* Top instruction pill */}
-      {!rect && (
+      {previewUrl && !rect && (
         <div className="pointer-events-none absolute left-1/2 top-6 -translate-x-1/2 rounded-full border border-white/20 bg-slate-950/78 px-4 py-1.5 text-xs text-slate-100 shadow-lg backdrop-blur-md">
           拖拽框选区域 · Esc 或右键退出
         </div>
